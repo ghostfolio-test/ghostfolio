@@ -1,3 +1,4 @@
+import type { AccessSettings } from './access-settings.interface';
 import type { Access } from './access.interface';
 import type { AccountBalance } from './account-balance.interface';
 import type { Activity, ActivityError } from './activities.interface';
@@ -34,7 +35,7 @@ import type { PortfolioPerformance } from './portfolio-performance.interface';
 import type { PortfolioPosition } from './portfolio-position.interface';
 import type { PortfolioReportRule } from './portfolio-report-rule.interface';
 import type { PortfolioSummary } from './portfolio-summary.interface';
-import type { Product } from './product';
+import type { Product } from './product.interface';
 import type { ReferralPartner } from './referral-partner.interface';
 import type { AccessTokenResponse } from './responses/access-token-response.interface';
 import type { AccountBalancesResponse } from './responses/account-balances-response.interface';
@@ -73,6 +74,10 @@ import type { OAuthResponse } from './responses/oauth-response.interface';
 import type { PlatformsResponse } from './responses/platforms-response.interface';
 import type { PortfolioDividendsResponse } from './responses/portfolio-dividends-response.interface';
 import type { PortfolioHoldingResponse } from './responses/portfolio-holding-response.interface';
+import type {
+  PortfolioHoldingWithHistoricalData,
+  PortfolioHoldingsHistoricalDataResponse
+} from './responses/portfolio-holdings-historical-data-response.interface';
 import type { PortfolioHoldingsResponse } from './responses/portfolio-holdings-response.interface';
 import type { PortfolioInvestmentsResponse } from './responses/portfolio-investments.interface';
 import type { PortfolioPerformanceResponse } from './responses/portfolio-performance-response.interface';
@@ -101,6 +106,7 @@ import type { XRayRulesSettings } from './x-ray-rules-settings.interface';
 
 export {
   Access,
+  AccessSettings,
   AccessTokenResponse,
   AccountBalance,
   AccountBalancesResponse,
@@ -167,6 +173,8 @@ export {
   PortfolioDetails,
   PortfolioDividendsResponse,
   PortfolioHoldingResponse,
+  PortfolioHoldingWithHistoricalData,
+  PortfolioHoldingsHistoricalDataResponse,
   PortfolioHoldingsResponse,
   PortfolioInvestmentsResponse,
   PortfolioPerformance,

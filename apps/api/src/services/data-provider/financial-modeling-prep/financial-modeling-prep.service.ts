@@ -47,16 +47,16 @@ import {
   isSameDay,
   parseISO
 } from 'date-fns';
-import { uniqBy } from 'lodash';
+import { isArray, uniqBy } from 'lodash';
 
 @Injectable()
 export class FinancialModelingPrepService
   implements DataProviderInterface, OnModuleInit
 {
   private static countriesMapping = {
-    'Korea (the Republic of)': 'South Korea',
-    'Russian Federation': 'Russia',
-    'Taiwan (Province of China)': 'Taiwan'
+    'Korea (the Republic of)': 'KR',
+    'Russian Federation': 'RU',
+    'Taiwan (Province of China)': 'TW'
   };
 
   private readonly logger = new Logger(FinancialModelingPrepService.name);
@@ -440,10 +440,14 @@ export class FinancialModelingPrepService
               signal: AbortSignal.timeout(requestTimeout)
             }
           )
-          .then(
-            (res) =>
-              res.json() as unknown as { price: number; symbol: string }[]
-          )
+          .then(async (res) => {
+            const json = (await res.json()) as unknown as {
+              price: number;
+              symbol: string;
+            }[];
+
+            return isArray(json) ? json : [];
+          })
       ]);
 
       for (const { currency, symbolTarget } of assetProfileResolutions) {

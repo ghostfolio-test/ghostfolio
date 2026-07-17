@@ -2,6 +2,7 @@ import { AccountBalanceService } from '@ghostfolio/api/app/account-balance/accou
 import { AccountService } from '@ghostfolio/api/app/account/account.service';
 import { CashDetails } from '@ghostfolio/api/app/account/interfaces/cash-details.interface';
 import { ActivitiesService } from '@ghostfolio/api/app/activities/activities.service';
+import { TransactionPoint } from '@ghostfolio/api/app/portfolio/interfaces/transaction-point.interface';
 import { UserService } from '@ghostfolio/api/app/user/user.service';
 import { getFactor } from '@ghostfolio/api/helper/portfolio.helper';
 import { AccountClusterRiskCurrentInvestment } from '@ghostfolio/api/models/rules/account-cluster-risk/current-investment';
@@ -41,6 +42,7 @@ import {
   DATE_FORMAT,
   getAssetProfileIdentifier,
   getSum,
+  isAccountExcluded,
   parseDate
 } from '@ghostfolio/common/helper';
 import {
@@ -53,6 +55,8 @@ import {
   InvestmentItem,
   PortfolioDetails,
   PortfolioHoldingResponse,
+  PortfolioHoldingWithHistoricalData,
+  PortfolioHoldingsHistoricalDataResponse,
   PortfolioInvestmentsResponse,
   PortfolioPerformanceResponse,
   PortfolioPosition,
@@ -95,6 +99,7 @@ import {
   parseISO,
   set
 } from 'date-fns';
+import { groupBy } from 'lodash';
 
 import { PortfolioCalculator } from './calculator/portfolio-calculator';
 import { PortfolioCalculatorFactory } from './calculator/portfolio-calculator.factory';
@@ -138,20 +143,16 @@ export class PortfolioService {
   }): Promise<AccountWithValue[]> {
     const where: Prisma.AccountWhereInput = { userId };
 
-    const filterByAccount = filters?.find(({ type }) => {
-      return type === 'ACCOUNT';
-    })?.id;
-
-    const filterByDataSource = filters?.find(({ type }) => {
-      return type === 'DATA_SOURCE';
-    })?.id;
-
-    const filterBySymbol = filters?.find(({ type }) => {
-      return type === 'SYMBOL';
-    })?.id;
+    const {
+      ACCOUNT: [filterByAccount] = [],
+      DATA_SOURCE: [filterByDataSource] = [],
+      SYMBOL: [filterBySymbol] = []
+    } = groupBy(filters, ({ type }) => {
+      return type;
+    });
 
     if (filterByAccount) {
-      where.id = filterByAccount;
+      where.id = filterByAccount.id;
     }
 
     if (filterByDataSource && filterBySymbol) {
@@ -159,8 +160,8 @@ export class PortfolioService {
         some: {
           SymbolProfile: {
             AND: [
-              { dataSource: filterByDataSource as DataSource },
-              { symbol: filterBySymbol }
+              { dataSource: filterByDataSource.id as DataSource },
+              { symbol: filterBySymbol.id }
             ]
           }
         }
@@ -172,7 +173,8 @@ export class PortfolioService {
         where,
         include: {
           activities: { include: { SymbolProfile: true } },
-          platform: true
+          platform: true,
+          tags: true
         },
         orderBy: { name: 'asc' }
       }),
@@ -274,17 +276,20 @@ export class PortfolioService {
 
     let activitiesCount = 0;
 
-    const searchQuery = filters.find(({ type }) => {
-      return type === 'SEARCH_QUERY';
-    })?.id;
+    const { SEARCH_QUERY: [filterBySearchQuery] = [] } = groupBy(
+      filters,
+      ({ type }) => {
+        return type;
+      }
+    );
 
-    if (searchQuery) {
+    if (filterBySearchQuery) {
       const fuse = new Fuse(accounts, {
         keys: ['name', 'platform.name'],
         threshold: 0.3
       });
 
-      accounts = fuse.search(searchQuery).map(({ item }) => {
+      accounts = fuse.search(filterBySearchQuery.id).map(({ item }) => {
         return item;
       });
     }
@@ -376,22 +381,143 @@ export class PortfolioService {
 
     let holdings = Object.values(holdingsMap);
 
-    const searchQuery = filters.find(({ type }) => {
-      return type === 'SEARCH_QUERY';
-    })?.id;
+    const { SEARCH_QUERY: [filterBySearchQuery] = [] } = groupBy(
+      filters,
+      ({ type }) => {
+        return type;
+      }
+    );
 
-    if (searchQuery) {
+    if (filterBySearchQuery) {
       const fuse = new Fuse(holdings, {
         keys: ['isin', 'name', 'symbol'],
         threshold: 0.3
       });
 
-      holdings = fuse.search(searchQuery).map(({ item }) => {
+      holdings = fuse.search(filterBySearchQuery.id).map(({ item }) => {
         return item;
       });
     }
 
     return holdings;
+  }
+
+  public async getHoldingsWithHistoricalData({
+    dateRange = DEFAULT_DATE_RANGE,
+    filters,
+    impersonationId,
+    userId
+  }: {
+    dateRange?: DateRange;
+    filters?: Filter[];
+    impersonationId: string;
+    userId: string;
+  }): Promise<PortfolioHoldingsHistoricalDataResponse> {
+    userId = await this.getUserId(impersonationId, userId);
+    const user = await this.userService.user({ id: userId });
+    const userCurrency = this.getUserCurrency(user);
+
+    const { activities } =
+      await this.activitiesService.getActivitiesForPortfolioCalculator({
+        filters,
+        userCurrency,
+        userId
+      });
+
+    const holdings = await this.getHoldings({
+      dateRange,
+      filters,
+      impersonationId,
+      userId
+    });
+
+    if (activities.length === 0 || holdings.length === 0) {
+      return { holdings: [] };
+    }
+
+    const portfolioCalculator = this.calculatorFactory.createCalculator({
+      activities,
+      filters,
+      userId,
+      calculationType: this.getUserPerformanceCalculationType(user),
+      currency: userCurrency
+    });
+
+    const transactionPoints = portfolioCalculator.getTransactionPoints();
+
+    const { positions } = await portfolioCalculator.getSnapshot();
+
+    const positionByAssetProfileIdentifier: {
+      [assetProfileIdentifier: string]: (typeof positions)[number];
+    } = {};
+
+    for (const position of positions) {
+      positionByAssetProfileIdentifier[
+        getAssetProfileIdentifier({
+          dataSource: position.dataSource,
+          symbol: position.symbol
+        })
+      ] = position;
+    }
+
+    const { endDate, startDate } = getIntervalFromDateRange({ dateRange });
+
+    const holdingsWithHistoricalData = await Promise.all(
+      holdings.map(
+        async (holding): Promise<PortfolioHoldingWithHistoricalData> => {
+          const { dataSource, symbol } = holding.assetProfile;
+
+          const position =
+            positionByAssetProfileIdentifier[
+              getAssetProfileIdentifier({ dataSource, symbol })
+            ];
+
+          const activitiesOfHolding = activities.filter(({ assetProfile }) => {
+            return (
+              assetProfile.dataSource === dataSource &&
+              assetProfile.symbol === symbol
+            );
+          });
+
+          if (!position || activitiesOfHolding.length === 0) {
+            return { ...holding, historicalData: [] };
+          }
+
+          const { dateOfFirstActivity, marketPrice } = position;
+
+          const historicalData = await this.dataProviderService.getHistorical(
+            [{ dataSource, symbol }],
+            'day',
+            parseISO(dateOfFirstActivity),
+            new Date()
+          );
+
+          const { historicalDataArray } = this.getHistoricalDataItemsForHolding(
+            {
+              activitiesOfHolding,
+              dataSource,
+              dateOfFirstActivity,
+              historicalData,
+              marketPrice,
+              symbol,
+              transactionPoints
+            }
+          );
+
+          return {
+            ...holding,
+            historicalData: historicalDataArray.filter(({ date }) => {
+              return (
+                !isBefore(parseDate(date), startDate) &&
+                !isAfter(parseDate(date), endDate)
+              );
+            })
+          };
+        }
+      )
+    );
+
+    return { holdings: holdingsWithHistoricalData };
   }
 
   public async getInvestments({
@@ -525,30 +651,18 @@ export class PortfolioService {
 
     const holdings: PortfolioDetails['holdings'] = {};
 
-    const totalValueInBaseCurrency = currentValueInBaseCurrency.plus(
-      cashDetails.balanceInBaseCurrency
-    );
+    const {
+      HOLDING_TYPE: [filterByHoldingType] = [],
+      TAG: [filterByTag] = []
+    } = groupBy(filters, ({ type }) => {
+      return type;
+    });
 
-    const isFilteredByAccount =
-      filters?.some(({ type }) => {
-        return type === 'ACCOUNT';
-      }) ?? false;
+    const isFilteredByClosedHoldings = filterByHoldingType?.id === 'CLOSED';
 
-    const isFilteredByClosedHoldings =
-      filters?.some(({ id, type }) => {
-        return id === 'CLOSED' && type === 'HOLDING_TYPE';
-      }) ?? false;
+    let filteredValueInBaseCurrency = currentValueInBaseCurrency;
 
-    let filteredValueInBaseCurrency = isFilteredByAccount
-      ? totalValueInBaseCurrency
-      : currentValueInBaseCurrency;
-
-    if (
-      filters?.length === 0 ||
-      (filters?.length === 1 &&
-        filters[0].id === AssetClass.LIQUIDITY &&
-        filters[0].type === 'ASSET_CLASS')
-    ) {
+    if (!this.activitiesService.areCashActivitiesExcludedByFilters(filters)) {
       filteredValueInBaseCurrency = filteredValueInBaseCurrency.plus(
         cashDetails.balanceInBaseCurrency
       );
@@ -700,11 +814,7 @@ export class PortfolioService {
       withExcludedAccounts
     });
 
-    if (
-      filters?.length === 1 &&
-      filters[0].id === TAG_ID_EMERGENCY_FUND &&
-      filters[0].type === 'TAG'
-    ) {
+    if (filters?.length === 1 && filterByTag?.id === TAG_ID_EMERGENCY_FUND) {
       const emergencyFundCashPositions = this.getCashPositions({
         cashDetails,
         userCurrency,
@@ -777,7 +887,7 @@ export class PortfolioService {
     symbol,
     userId
   }: {
-    impersonationId: string;
+    impersonationId?: string;
     userId: string;
   } & AssetProfileIdentifier): Promise<PortfolioHoldingResponse> {
     userId = await this.getUserId(impersonationId, userId);
@@ -840,10 +950,9 @@ export class PortfolioService {
       timeWeightedInvestmentWithCurrencyEffect
     } = holding;
 
-    const activitiesOfHolding = activities.filter(({ SymbolProfile }) => {
+    const activitiesOfHolding = activities.filter(({ assetProfile }) => {
       return (
-        SymbolProfile.dataSource === dataSource &&
-        SymbolProfile.symbol === symbol
+        assetProfile.dataSource === dataSource && assetProfile.symbol === symbol
       );
     });
 
@@ -875,75 +984,20 @@ export class PortfolioService {
       new Date()
     );
 
-    const historicalDataArray: HistoricalDataItem[] = [];
-    let marketPriceMax = Math.max(
-      activitiesOfHolding[0].unitPriceInAssetProfileCurrency,
-      marketPrice
-    );
-    let marketPriceMaxDate =
-      marketPrice > activitiesOfHolding[0].unitPriceInAssetProfileCurrency
-        ? new Date()
-        : activitiesOfHolding[0].date;
-    let marketPriceMin = Math.min(
-      activitiesOfHolding[0].unitPriceInAssetProfileCurrency,
-      marketPrice
-    );
-
-    const historicalDataItems =
-      historicalData[getAssetProfileIdentifier({ dataSource, symbol })];
-
-    if (historicalDataItems) {
-      let j = -1;
-      for (const [date, { marketPrice }] of Object.entries(
-        historicalDataItems
-      )) {
-        while (
-          j + 1 < transactionPoints.length &&
-          !isAfter(parseDate(transactionPoints[j + 1].date), parseDate(date))
-        ) {
-          j++;
-        }
-
-        let currentAveragePrice = 0;
-        let currentQuantity = 0;
-
-        const currentSymbol = transactionPoints[j]?.items.find(
-          (transactionPointSymbol) => {
-            return transactionPointSymbol.symbol === symbol;
-          }
-        );
-
-        if (currentSymbol) {
-          currentAveragePrice = currentSymbol.averagePrice.toNumber();
-          currentQuantity = currentSymbol.quantity.toNumber();
-        }
-
-        historicalDataArray.push({
-          date,
-          averagePrice: currentAveragePrice,
-          marketPrice:
-            historicalDataArray.length > 0 ? marketPrice : currentAveragePrice,
-          quantity: currentQuantity
-        });
-
-        if (marketPrice > marketPriceMax) {
-          marketPriceMax = marketPrice;
-          marketPriceMaxDate = parseISO(date);
-        }
-        marketPriceMin = Math.min(
-          marketPrice ?? Number.MAX_SAFE_INTEGER,
-          marketPriceMin
-        );
-      }
-    } else {
-      // Add historical entry for buy date, if no historical data available
-      historicalDataArray.push({
-        averagePrice: activitiesOfHolding[0].unitPriceInAssetProfileCurrency,
-        date: dateOfFirstActivity,
-        marketPrice: activitiesOfHolding[0].unitPriceInAssetProfileCurrency,
-        quantity: activitiesOfHolding[0].quantity
-      });
-    }
+    const {
+      historicalDataArray,
+      marketPriceMax,
+      marketPriceMaxDate,
+      marketPriceMin
+    } = this.getHistoricalDataItemsForHolding({
+      activitiesOfHolding,
+      dataSource,
+      dateOfFirstActivity,
+      historicalData,
+      marketPrice,
+      symbol,
+      transactionPoints
+    });
 
     const performancePercent =
       this.benchmarkService.calculateChangeInPercentage(
@@ -957,7 +1011,6 @@ export class PortfolioService {
       marketPrice,
       marketPriceMax,
       marketPriceMin,
-      SymbolProfile,
       tags,
       assetProfile: {
         assetClass: SymbolProfile.assetClass,
@@ -1378,17 +1431,13 @@ export class PortfolioService {
 
   public async updateTags({
     dataSource,
-    impersonationId,
     symbol,
     tags,
     userId
   }: {
-    impersonationId: string;
     tags: Tag[];
     userId: string;
   } & AssetProfileIdentifier) {
-    userId = await this.getUserId(impersonationId, userId);
-
     await this.activitiesService.assignTags({
       dataSource,
       symbol,
@@ -1897,7 +1946,7 @@ export class PortfolioService {
 
     for (const activity of activities) {
       if (
-        activity.account?.isExcluded ||
+        (activity.account && isAccountExcluded(activity.account)) ||
         activity.tags?.some(({ id }) => {
           return id === TAG_ID_EXCLUDE_FROM_ANALYSIS;
         })
@@ -2072,11 +2121,11 @@ export class PortfolioService {
         .filter(({ isDraft, type }) => {
           return isDraft === false && type === activityType;
         })
-        .map(({ currency, quantity, SymbolProfile, unitPrice }) => {
+        .map(({ assetProfile, currency, quantity, unitPrice }) => {
           return new Big(
             this.exchangeRateDataService.toCurrency(
               new Big(quantity).mul(unitPrice).toNumber(),
-              currency ?? SymbolProfile.currency,
+              currency ?? assetProfile.currency,
               userCurrency
             )
           );
@@ -2097,6 +2146,104 @@ export class PortfolioService {
         userSettings?.emergencyFund ?? 0
       )
     );
+  }
+
+  private getHistoricalDataItemsForHolding({
+    activitiesOfHolding,
+    dataSource,
+    dateOfFirstActivity,
+    historicalData,
+    marketPrice,
+    symbol,
+    transactionPoints
+  }: {
+    activitiesOfHolding: Activity[];
+    dateOfFirstActivity: string;
+    historicalData: Awaited<ReturnType<DataProviderService['getHistorical']>>;
+    marketPrice: number;
+    transactionPoints: TransactionPoint[];
+  } & AssetProfileIdentifier): {
+    historicalDataArray: HistoricalDataItem[];
+    marketPriceMax: number;
+    marketPriceMaxDate: Date;
+    marketPriceMin: number;
+  } {
+    const historicalDataArray: HistoricalDataItem[] = [];
+    let marketPriceMax = Math.max(
+      activitiesOfHolding[0].unitPriceInAssetProfileCurrency,
+      marketPrice
+    );
+    let marketPriceMaxDate =
+      marketPrice > activitiesOfHolding[0].unitPriceInAssetProfileCurrency
+        ? new Date()
+        : activitiesOfHolding[0].date;
+    let marketPriceMin = Math.min(
+      activitiesOfHolding[0].unitPriceInAssetProfileCurrency,
+      marketPrice
+    );
+
+    const historicalDataItems =
+      historicalData[getAssetProfileIdentifier({ dataSource, symbol })];
+
+    if (historicalDataItems) {
+      let j = -1;
+      for (const [date, { marketPrice }] of Object.entries(
+        historicalDataItems
+      )) {
+        while (
+          j + 1 < transactionPoints.length &&
+          !isAfter(parseDate(transactionPoints[j + 1].date), parseDate(date))
+        ) {
+          j++;
+        }
+
+        let currentAveragePrice = 0;
+        let currentQuantity = 0;
+
+        const currentSymbol = transactionPoints[j]?.items.find(
+          (transactionPointSymbol) => {
+            return transactionPointSymbol.symbol === symbol;
+          }
+        );
+
+        if (currentSymbol) {
+          currentAveragePrice = currentSymbol.averagePrice.toNumber();
+          currentQuantity = currentSymbol.quantity.toNumber();
+        }
+
+        historicalDataArray.push({
+          date,
+          averagePrice: currentAveragePrice,
+          marketPrice:
+            historicalDataArray.length > 0 ? marketPrice : currentAveragePrice,
+          quantity: currentQuantity
+        });
+
+        if (marketPrice > marketPriceMax) {
+          marketPriceMax = marketPrice;
+          marketPriceMaxDate = parseISO(date);
+        }
+        marketPriceMin = Math.min(
+          marketPrice ?? Number.MAX_SAFE_INTEGER,
+          marketPriceMin
+        );
+      }
+    } else {
+      // Add historical entry for buy date, if no historical data available
+      historicalDataArray.push({
+        averagePrice: activitiesOfHolding[0].unitPriceInAssetProfileCurrency,
+        date: dateOfFirstActivity,
+        marketPrice: activitiesOfHolding[0].unitPriceInAssetProfileCurrency,
+        quantity: activitiesOfHolding[0].quantity
+      });
+    }
+
+    return {
+      historicalDataArray,
+      marketPriceMax,
+      marketPriceMaxDate,
+      marketPriceMin
+    };
   }
 
   private getUserCurrency(aUser?: UserWithSettings) {
@@ -2141,13 +2288,14 @@ export class PortfolioService {
     let currentAccounts: (Account & {
       Order?: Order[];
       platform?: Platform;
+      tags?: Tag[];
     })[] = [];
 
     if (filters.length === 0) {
       currentAccounts = await this.accountService.getAccounts(userId);
     } else if (filters.length === 1 && filters[0].type === 'ACCOUNT') {
       currentAccounts = await this.accountService.accounts({
-        include: { platform: true },
+        include: { platform: true, tags: true },
         where: { id: filters[0].id }
       });
     } else {
@@ -2164,13 +2312,13 @@ export class PortfolioService {
       );
 
       currentAccounts = await this.accountService.accounts({
-        include: { platform: true },
+        include: { platform: true, tags: true },
         where: { id: { in: accountIds } }
       });
     }
 
     currentAccounts = currentAccounts.filter((account) => {
-      return withExcludedAccounts || account.isExcluded === false;
+      return withExcludedAccounts || !isAccountExcluded(account);
     });
 
     // Iterate over the accounts plus a null entry to group activities without
@@ -2213,16 +2361,11 @@ export class PortfolioService {
         }
       }
 
-      for (const {
-        account,
-        quantity,
-        SymbolProfile,
-        type
-      } of ordersByAccount) {
+      for (const { account, assetProfile, quantity, type } of ordersByAccount) {
         const currentValueOfSymbolInBaseCurrency =
           getFactor(type) *
           quantity *
-          (portfolioItemsNow[SymbolProfile.symbol]?.marketPriceInBaseCurrency ??
+          (portfolioItemsNow[assetProfile.symbol]?.marketPriceInBaseCurrency ??
             0);
 
         if (accounts[account?.id || UNKNOWN_KEY]?.valueInBaseCurrency) {

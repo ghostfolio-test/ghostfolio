@@ -24,6 +24,7 @@ import {
   PortfolioDetails,
   PortfolioDividendsResponse,
   PortfolioHoldingResponse,
+  PortfolioHoldingsHistoricalDataResponse,
   PortfolioHoldingsResponse,
   PortfolioInvestmentsResponse,
   PortfolioPerformanceResponse,
@@ -456,6 +457,40 @@ export class PortfolioController {
     return { holdings };
   }
 
+  @Get('holdings-historical')
+  @UseGuards(AuthGuard('jwt'), HasPermissionGuard)
+  @UseInterceptors(RedactValuesInResponseInterceptor)
+  @UseInterceptors(TransformDataSourceInRequestInterceptor)
+  @UseInterceptors(TransformDataSourceInResponseInterceptor)
+  public async getHoldingsWithHistoricalData(
+    @Headers(HEADER_KEY_IMPERSONATION.toLowerCase()) impersonationId: string,
+    @Query('accounts') filterByAccounts?: string,
+    @Query('assetClasses') filterByAssetClasses?: string,
+    @Query('dataSource') filterByDataSource?: string,
+    @Query('holdingType') filterByHoldingType?: string,
+    @Query('query') filterBySearchQuery?: string,
+    @Query('range') dateRange: DateRange = DEFAULT_DATE_RANGE,
+    @Query('symbol') filterBySymbol?: string,
+    @Query('tags') filterByTags?: string
+  ): Promise<PortfolioHoldingsHistoricalDataResponse> {
+    const filters = this.apiService.buildFiltersFromQueryParams({
+      filterByAccounts,
+      filterByAssetClasses,
+      filterByDataSource,
+      filterByHoldingType,
+      filterBySearchQuery,
+      filterBySymbol,
+      filterByTags
+    });
+
+    return this.portfolioService.getHoldingsWithHistoricalData({
+      dateRange,
+      filters,
+      impersonationId,
+      userId: this.request.user.id
+    });
+  }
+
   @Get('investments')
   @UseGuards(AuthGuard('jwt'), HasPermissionGuard)
   @UseInterceptors(TransformDataSourceInRequestInterceptor)
@@ -672,13 +707,11 @@ export class PortfolioController {
   @UseGuards(AuthGuard('jwt'), HasPermissionGuard)
   public async updateHoldingTags(
     @Body() data: UpdateHoldingTagsDto,
-    @Headers(HEADER_KEY_IMPERSONATION.toLowerCase()) impersonationId: string,
     @Param('dataSource') dataSource: DataSource,
     @Param('symbol') symbol: string
   ): Promise<void> {
     const holding = await this.portfolioService.getHolding({
       dataSource,
-      impersonationId,
       symbol,
       userId: this.request.user.id
     });
@@ -692,7 +725,6 @@ export class PortfolioController {
 
     await this.portfolioService.updateTags({
       dataSource,
-      impersonationId,
       symbol,
       tags: data.tags,
       userId: this.request.user.id
