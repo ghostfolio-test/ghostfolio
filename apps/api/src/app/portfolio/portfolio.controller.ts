@@ -24,6 +24,7 @@ import {
   PortfolioDetails,
   PortfolioDividendsResponse,
   PortfolioHoldingResponse,
+  PortfolioHoldingsHistoricalDataResponse,
   PortfolioHoldingsResponse,
   PortfolioInvestmentsResponse,
   PortfolioPerformanceResponse,
@@ -454,6 +455,40 @@ export class PortfolioController {
     });
 
     return { holdings };
+  }
+
+  @Get('holdings-historical')
+  @UseGuards(AuthGuard('jwt'), HasPermissionGuard)
+  @UseInterceptors(RedactValuesInResponseInterceptor)
+  @UseInterceptors(TransformDataSourceInRequestInterceptor)
+  @UseInterceptors(TransformDataSourceInResponseInterceptor)
+  public async getHoldingsWithHistoricalData(
+    @Headers(HEADER_KEY_IMPERSONATION.toLowerCase()) impersonationId: string,
+    @Query('accounts') filterByAccounts?: string,
+    @Query('assetClasses') filterByAssetClasses?: string,
+    @Query('dataSource') filterByDataSource?: string,
+    @Query('holdingType') filterByHoldingType?: string,
+    @Query('query') filterBySearchQuery?: string,
+    @Query('range') dateRange: DateRange = DEFAULT_DATE_RANGE,
+    @Query('symbol') filterBySymbol?: string,
+    @Query('tags') filterByTags?: string
+  ): Promise<PortfolioHoldingsHistoricalDataResponse> {
+    const filters = this.apiService.buildFiltersFromQueryParams({
+      filterByAccounts,
+      filterByAssetClasses,
+      filterByDataSource,
+      filterByHoldingType,
+      filterBySearchQuery,
+      filterBySymbol,
+      filterByTags
+    });
+
+    return this.portfolioService.getHoldingsWithHistoricalData({
+      dateRange,
+      filters,
+      impersonationId,
+      userId: this.request.user.id
+    });
   }
 
   @Get('investments')

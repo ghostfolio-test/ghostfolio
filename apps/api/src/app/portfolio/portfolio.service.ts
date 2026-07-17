@@ -2,6 +2,7 @@ import { AccountBalanceService } from '@ghostfolio/api/app/account-balance/accou
 import { AccountService } from '@ghostfolio/api/app/account/account.service';
 import { CashDetails } from '@ghostfolio/api/app/account/interfaces/cash-details.interface';
 import { ActivitiesService } from '@ghostfolio/api/app/activities/activities.service';
+import { TransactionPoint } from '@ghostfolio/api/app/portfolio/interfaces/transaction-point.interface';
 import { UserService } from '@ghostfolio/api/app/user/user.service';
 import { getFactor } from '@ghostfolio/api/helper/portfolio.helper';
 import { AccountClusterRiskCurrentInvestment } from '@ghostfolio/api/models/rules/account-cluster-risk/current-investment';
@@ -54,6 +55,8 @@ import {
   InvestmentItem,
   PortfolioDetails,
   PortfolioHoldingResponse,
+  PortfolioHoldingWithHistoricalData,
+  PortfolioHoldingsHistoricalDataResponse,
   PortfolioInvestmentsResponse,
   PortfolioPerformanceResponse,
   PortfolioPosition,
@@ -397,6 +400,124 @@ export class PortfolioService {
     }
 
     return holdings;
+  }
+
+  public async getHoldingsWithHistoricalData({
+    dateRange = DEFAULT_DATE_RANGE,
+    filters,
+    impersonationId,
+    userId
+  }: {
+    dateRange?: DateRange;
+    filters?: Filter[];
+    impersonationId: string;
+    userId: string;
+  }): Promise<PortfolioHoldingsHistoricalDataResponse> {
+    userId = await this.getUserId(impersonationId, userId);
+    const user = await this.userService.user({ id: userId });
+    const userCurrency = this.getUserCurrency(user);
+
+    const { activities } =
+      await this.activitiesService.getActivitiesForPortfolioCalculator({
+        filters,
+        userCurrency,
+        userId
+      });
+
+    const holdings = await this.getHoldings({
+      dateRange,
+      filters,
+      impersonationId,
+      userId
+    });
+
+    if (activities.length === 0 || holdings.length === 0) {
+      return { holdings: [] };
+    }
+
+    const portfolioCalculator = this.calculatorFactory.createCalculator({
+      activities,
+      filters,
+      userId,
+      calculationType: this.getUserPerformanceCalculationType(user),
+      currency: userCurrency
+    });
+
+    const transactionPoints = portfolioCalculator.getTransactionPoints();
+
+    const { positions } = await portfolioCalculator.getSnapshot();
+
+    const positionByAssetProfileIdentifier: {
+      [assetProfileIdentifier: string]: (typeof positions)[number];
+    } = {};
+
+    for (const position of positions) {
+      positionByAssetProfileIdentifier[
+        getAssetProfileIdentifier({
+          dataSource: position.dataSource,
+          symbol: position.symbol
+        })
+      ] = position;
+    }
+
+    const { endDate, startDate } = getIntervalFromDateRange({ dateRange });
+
+    const holdingsWithHistoricalData = await Promise.all(
+      holdings.map(
+        async (holding): Promise<PortfolioHoldingWithHistoricalData> => {
+          const { dataSource, symbol } = holding.assetProfile;
+
+          const position =
+            positionByAssetProfileIdentifier[
+              getAssetProfileIdentifier({ dataSource, symbol })
+            ];
+
+          const activitiesOfHolding = activities.filter(({ assetProfile }) => {
+            return (
+              assetProfile.dataSource === dataSource &&
+              assetProfile.symbol === symbol
+            );
+          });
+
+          if (!position || activitiesOfHolding.length === 0) {
+            return { ...holding, historicalData: [] };
+          }
+
+          const { dateOfFirstActivity, marketPrice } = position;
+
+          const historicalData = await this.dataProviderService.getHistorical(
+            [{ dataSource, symbol }],
+            'day',
+            parseISO(dateOfFirstActivity),
+            new Date()
+          );
+
+          const { historicalDataArray } = this.getHistoricalDataItemsForHolding(
+            {
+              activitiesOfHolding,
+              dataSource,
+              dateOfFirstActivity,
+              historicalData,
+              marketPrice,
+              symbol,
+              transactionPoints
+            }
+          );
+
+          return {
+            ...holding,
+            historicalData: historicalDataArray.filter(({ date }) => {
+              return (
+                !isBefore(parseDate(date), startDate) &&
+                !isAfter(parseDate(date), endDate)
+              );
+            })
+          };
+        }
+      )
+    );
+
+    return { holdings: holdingsWithHistoricalData };
   }
 
   public async getInvestments({
@@ -863,75 +984,20 @@ export class PortfolioService {
       new Date()
     );
 
-    const historicalDataArray: HistoricalDataItem[] = [];
-    let marketPriceMax = Math.max(
-      activitiesOfHolding[0].unitPriceInAssetProfileCurrency,
-      marketPrice
-    );
-    let marketPriceMaxDate =
-      marketPrice > activitiesOfHolding[0].unitPriceInAssetProfileCurrency
-        ? new Date()
-        : activitiesOfHolding[0].date;
-    let marketPriceMin = Math.min(
-      activitiesOfHolding[0].unitPriceInAssetProfileCurrency,
-      marketPrice
-    );
-
-    const historicalDataItems =
-      historicalData[getAssetProfileIdentifier({ dataSource, symbol })];
-
-    if (historicalDataItems) {
-      let j = -1;
-      for (const [date, { marketPrice }] of Object.entries(
-        historicalDataItems
-      )) {
-        while (
-          j + 1 < transactionPoints.length &&
-          !isAfter(parseDate(transactionPoints[j + 1].date), parseDate(date))
-        ) {
-          j++;
-        }
-
-        let currentAveragePrice = 0;
-        let currentQuantity = 0;
-
-        const currentSymbol = transactionPoints[j]?.items.find(
-          (transactionPointSymbol) => {
-            return transactionPointSymbol.symbol === symbol;
-          }
-        );
-
-        if (currentSymbol) {
-          currentAveragePrice = currentSymbol.averagePrice.toNumber();
-          currentQuantity = currentSymbol.quantity.toNumber();
-        }
-
-        historicalDataArray.push({
-          date,
-          averagePrice: currentAveragePrice,
-          marketPrice:
-            historicalDataArray.length > 0 ? marketPrice : currentAveragePrice,
-          quantity: currentQuantity
-        });
-
-        if (marketPrice > marketPriceMax) {
-          marketPriceMax = marketPrice;
-          marketPriceMaxDate = parseISO(date);
-        }
-        marketPriceMin = Math.min(
-          marketPrice ?? Number.MAX_SAFE_INTEGER,
-          marketPriceMin
-        );
-      }
-    } else {
-      // Add historical entry for buy date, if no historical data available
-      historicalDataArray.push({
-        averagePrice: activitiesOfHolding[0].unitPriceInAssetProfileCurrency,
-        date: dateOfFirstActivity,
-        marketPrice: activitiesOfHolding[0].unitPriceInAssetProfileCurrency,
-        quantity: activitiesOfHolding[0].quantity
-      });
-    }
+    const {
+      historicalDataArray,
+      marketPriceMax,
+      marketPriceMaxDate,
+      marketPriceMin
+    } = this.getHistoricalDataItemsForHolding({
+      activitiesOfHolding,
+      dataSource,
+      dateOfFirstActivity,
+      historicalData,
+      marketPrice,
+      symbol,
+      transactionPoints
+    });
 
     const performancePercent =
       this.benchmarkService.calculateChangeInPercentage(
@@ -2080,6 +2146,104 @@ export class PortfolioService {
         userSettings?.emergencyFund ?? 0
       )
     );
+  }
+
+  private getHistoricalDataItemsForHolding({
+    activitiesOfHolding,
+    dataSource,
+    dateOfFirstActivity,
+    historicalData,
+    marketPrice,
+    symbol,
+    transactionPoints
+  }: {
+    activitiesOfHolding: Activity[];
+    dateOfFirstActivity: string;
+    historicalData: Awaited<ReturnType<DataProviderService['getHistorical']>>;
+    marketPrice: number;
+    transactionPoints: TransactionPoint[];
+  } & AssetProfileIdentifier): {
+    historicalDataArray: HistoricalDataItem[];
+    marketPriceMax: number;
+    marketPriceMaxDate: Date;
+    marketPriceMin: number;
+  } {
+    const historicalDataArray: HistoricalDataItem[] = [];
+    let marketPriceMax = Math.max(
+      activitiesOfHolding[0].unitPriceInAssetProfileCurrency,
+      marketPrice
+    );
+    let marketPriceMaxDate =
+      marketPrice > activitiesOfHolding[0].unitPriceInAssetProfileCurrency
+        ? new Date()
+        : activitiesOfHolding[0].date;
+    let marketPriceMin = Math.min(
+      activitiesOfHolding[0].unitPriceInAssetProfileCurrency,
+      marketPrice
+    );
+
+    const historicalDataItems =
+      historicalData[getAssetProfileIdentifier({ dataSource, symbol })];
+
+    if (historicalDataItems) {
+      let j = -1;
+      for (const [date, { marketPrice }] of Object.entries(
+        historicalDataItems
+      )) {
+        while (
+          j + 1 < transactionPoints.length &&
+          !isAfter(parseDate(transactionPoints[j + 1].date), parseDate(date))
+        ) {
+          j++;
+        }
+
+        let currentAveragePrice = 0;
+        let currentQuantity = 0;
+
+        const currentSymbol = transactionPoints[j]?.items.find(
+          (transactionPointSymbol) => {
+            return transactionPointSymbol.symbol === symbol;
+          }
+        );
+
+        if (currentSymbol) {
+          currentAveragePrice = currentSymbol.averagePrice.toNumber();
+          currentQuantity = currentSymbol.quantity.toNumber();
+        }
+
+        historicalDataArray.push({
+          date,
+          averagePrice: currentAveragePrice,
+          marketPrice:
+            historicalDataArray.length > 0 ? marketPrice : currentAveragePrice,
+          quantity: currentQuantity
+        });
+
+        if (marketPrice > marketPriceMax) {
+          marketPriceMax = marketPrice;
+          marketPriceMaxDate = parseISO(date);
+        }
+        marketPriceMin = Math.min(
+          marketPrice ?? Number.MAX_SAFE_INTEGER,
+          marketPriceMin
+        );
+      }
+    } else {
+      // Add historical entry for buy date, if no historical data available
+      historicalDataArray.push({
+        averagePrice: activitiesOfHolding[0].unitPriceInAssetProfileCurrency,
+        date: dateOfFirstActivity,
+        marketPrice: activitiesOfHolding[0].unitPriceInAssetProfileCurrency,
+        quantity: activitiesOfHolding[0].quantity
+      });
+    }
+
+    return {
+      historicalDataArray,
+      marketPriceMax,
+      marketPriceMaxDate,
+      marketPriceMin
+    };
   }
 
   private getUserCurrency(aUser?: UserWithSettings) {

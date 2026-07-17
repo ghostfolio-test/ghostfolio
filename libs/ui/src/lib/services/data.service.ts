@@ -47,6 +47,7 @@ import {
   PortfolioDetails,
   PortfolioDividendsResponse,
   PortfolioHoldingResponse,
+  PortfolioHoldingsHistoricalDataResponse,
   PortfolioHoldingsResponse,
   PortfolioInvestmentsResponse,
   PortfolioPerformanceResponse,
@@ -686,6 +687,27 @@ export class DataService {
           return response;
         })
       );
+  }
+
+  public fetchPortfolioHoldingsWithHistoricalData({
+    filters,
+    range
+  }: {
+    filters?: Filter[];
+    range?: DateRange;
+  } = {}) {
+    let params = this.buildFiltersAsQueryParams({ filters });
+
+    if (range) {
+      params = params.append('range', range);
+    }
+
+    return this.http.get<PortfolioHoldingsHistoricalDataResponse>(
+      '/api/v1/portfolio/holdings-historical',
+      {
+        params
+      }
+    );
   }
 
   public fetchPortfolioPerformance({

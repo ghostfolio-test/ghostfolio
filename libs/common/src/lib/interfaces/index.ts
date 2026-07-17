@@ -74,6 +74,10 @@ import type { OAuthResponse } from './responses/oauth-response.interface';
 import type { PlatformsResponse } from './responses/platforms-response.interface';
 import type { PortfolioDividendsResponse } from './responses/portfolio-dividends-response.interface';
 import type { PortfolioHoldingResponse } from './responses/portfolio-holding-response.interface';
+import type {
+  PortfolioHoldingWithHistoricalData,
+  PortfolioHoldingsHistoricalDataResponse
+} from './responses/portfolio-holdings-historical-data-response.interface';
 import type { PortfolioHoldingsResponse } from './responses/portfolio-holdings-response.interface';
 import type { PortfolioInvestmentsResponse } from './responses/portfolio-investments.interface';
 import type { PortfolioPerformanceResponse } from './responses/portfolio-performance-response.interface';
@@ -169,6 +173,8 @@ export {
   PortfolioDetails,
   PortfolioDividendsResponse,
   PortfolioHoldingResponse,
+  PortfolioHoldingWithHistoricalData,
+  PortfolioHoldingsHistoricalDataResponse,
   PortfolioHoldingsResponse,
   PortfolioInvestmentsResponse,
   PortfolioPerformance,
